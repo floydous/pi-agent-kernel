@@ -156,6 +156,24 @@ export function registerReadTool(pi: ExtensionAPI, deps: SessionDeps): void {
 				}),
 			),
 		}),
+		prepareArguments(args: any) {
+			if (!args || typeof args !== "object" || Array.isArray(args)) return args;
+			let out: Record<string, any> | null = null;
+			if (typeof args.paths === "string") {
+				const trimmed = args.paths.trim();
+				out = { ...args, paths: trimmed ? [trimmed] : [] };
+			}
+			if (Array.isArray(args.path)) {
+				const coerced = args.path.filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0);
+				const base = out ?? { ...args };
+				delete base.path;
+				if (!Array.isArray(base.paths) || base.paths.length === 0) {
+					base.paths = coerced;
+				}
+				out = base;
+			}
+			return out ?? args;
+		},
 		async execute(
 			_toolCallId: string,
 			params: any,
@@ -222,6 +240,7 @@ export function registerReadTool(pi: ExtensionAPI, deps: SessionDeps): void {
 				let hasAnySuccess = false;
 				let cumulativeBytes = 0;
 
+				globalEpistemicGuard.withBatchPersist(deps.getSessionId(ctx), ctx.cwd, () => {
 				for (let i = 0; i < pathsToRead.length; i++) {
 					const filePath = pathsToRead[i];
 					if (cumulativeBytes >= MAX_BATCH_BYTES) {
@@ -340,6 +359,7 @@ export function registerReadTool(pi: ExtensionAPI, deps: SessionDeps): void {
 						results.push(`=== file: ${relPath} ===\nError reading file: ${err.message}`);
 					}
 				}
+				});
 
 				if (targetPaths.length > MAX_BATCH_PATHS) {
 					results.push(`[...] Note: Truncated to first ${MAX_BATCH_PATHS} files (${targetPaths.length - MAX_BATCH_PATHS} omitted).`);

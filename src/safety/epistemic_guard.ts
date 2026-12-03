@@ -56,6 +56,55 @@ export function resolveUserPath(
 		: path.resolve(cwd, expanded);
 }
 
+const REDIRECT_OPERATORS = new Set([">", ">>", "<", "1>", "1>>", "2>", "2>>", "&>", "&>>", "2>&1"]);
+const VALUE_FLAGS_BY_COMMAND: Record<string, { short: Set<string>; long: Set<string>; patternFlags?: Set<string> }> = {
+	rg: {
+		short: new Set(["A", "B", "C", "m", "g", "e", "f", "t", "T", "E", "M", "j"]),
+		long: new Set([
+			"--after-context", "--before-context", "--context", "--max-count", "--glob", "--iglob",
+			"--regexp", "--file", "--type", "--type-not", "--max-depth", "--encoding", "--color",
+			"--colors", "--max-columns", "--threads",
+		]),
+		patternFlags: new Set(["-e", "-f", "--regexp", "--file"]),
+	},
+	grep: {
+		short: new Set(["A", "B", "C", "m", "e", "f"]),
+		long: new Set([
+			"--after-context", "--before-context", "--context", "--max-count", "--regexp", "--file",
+			"--include", "--exclude", "--exclude-dir", "--color",
+		]),
+		patternFlags: new Set(["-e", "-f", "--regexp", "--file"]),
+	},
+	head: {
+		short: new Set(["n", "c"]),
+		long: new Set(["--lines", "--bytes"]),
+	},
+	tail: {
+		short: new Set(["n", "c"]),
+		long: new Set(["--lines", "--bytes"]),
+	},
+	sed: {
+		short: new Set(["e", "f"]),
+		long: new Set(["--expression", "--file"]),
+		patternFlags: new Set(["-e", "-f", "--expression", "--file"]),
+	},
+	awk: {
+		short: new Set(["F", "v", "f"]),
+		long: new Set(["--field-separator", "--assign", "--file"]),
+		patternFlags: new Set(["-f", "--file"]),
+	},
+};
+
+function hasOutputRedirection(subCommand: string): boolean {
+	// Replace quoted strings with a non-whitespace placeholder so `>` inside patterns
+	// is ignored while quoted redirect targets (`> "out.txt"`) remain detectable.
+	const unquoted = subCommand.replace(/"[^"]*"|'[^']*'/g, " __Q__ ");
+	// Ignore fd-to-fd merges like `2>&1` and stderr-only redirects (`2>/dev/null`);
+	// only stdout/combined redirection (`>`, `>>`, `1>`, `&>`) suppresses stdout.
+	const withoutFdMerge = unquoted.replace(/\b\d+>&\d+\b/g, " ");
+	return /(?:^|\s)(?:1|&)?>>?\s*\S/.test(withoutFdMerge);
+}
+
 export function extractInspectedFilesFromCommand(
 	command: string,
 	cwd: string = process.cwd(),
@@ -111,17 +160,66 @@ export function extractInspectedFilesFromCommand(
 			continue;
 		}
 
-		const positional = tokens
-			.slice(1)
-			.filter(
-				(token) =>
-					!token.startsWith("-") && ![">", ">>", "<", "2>", "2>&1"].includes(token),
-			);
+		const flagSpec = VALUE_FLAGS_BY_COMMAND[command];
+		const positional: string[] = [];
+		let hasExplicitPattern = false;
+		let afterDoubleDash = false;
+		for (let i = 1; i < tokens.length; i++) {
+			const token = tokens[i]!;
+			if (REDIRECT_OPERATORS.has(token)) {
+				// Skip redirect target token (e.g. `> out.txt`, `< in.txt`), except `2>&1` which takes no operand.
+				if (token !== "2>&1") i++;
+				continue;
+			}
+			// Handle attached redirect tokens like `>out.txt` or `2>/dev/null`.
+			if (/^(?:\d?|&)?>>?\S/.test(token) || /^<\S/.test(token)) {
+				continue;
+			}
+			if (afterDoubleDash) {
+				positional.push(token);
+				continue;
+			}
+			if (token === "--") {
+				afterDoubleDash = true;
+				continue;
+			}
+			if (token.startsWith("--")) {
+				const eqIdx = token.indexOf("=");
+				const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+				if (flagSpec?.patternFlags?.has(flagName)) {
+					hasExplicitPattern = true;
+				}
+				if (eqIdx === -1 && flagSpec?.long.has(flagName)) {
+					i++; // consume separate value token
+				}
+				continue;
+			}
+			if (token.startsWith("-") && token.length > 1) {
+				const body = token.slice(1);
+				if (flagSpec) {
+					// Check short flags; stop as soon as a value-taking flag is encountered.
+					for (let j = 0; j < body.length; j++) {
+						const ch = body[j]!;
+						if (flagSpec.patternFlags?.has(`-${ch}`)) {
+							hasExplicitPattern = true;
+						}
+						if (flagSpec.short.has(ch)) {
+							// Value is attached if remaining chars exist (e.g. `-C3`, `-n20`); otherwise consume next token.
+							if (j === body.length - 1) {
+								i++;
+							}
+							break;
+						}
+					}
+				}
+				continue;
+			}
+			positional.push(token);
+		}
+
 		let candidates: string[];
-		if (command === "grep" || command === "rg" || command === "awk") {
-			candidates = positional.slice(1);
-		} else if (command === "sed") {
-			candidates = positional.slice(1);
+		if (command === "grep" || command === "rg" || command === "awk" || command === "sed") {
+			candidates = hasExplicitPattern ? positional : positional.slice(1);
 		} else {
 			candidates = positional;
 		}
@@ -479,28 +577,29 @@ export function parsePagingAndDiffOutput(
 	outputText: string,
 	candidateFiles: string[],
 	cwd = process.cwd(),
+	allowSubsliceMatch = false,
 ): Map<string, number[]> {
 	const result = new Map<string, number[]>();
-	if (candidateFiles.length === 0 || !outputText) return result;
-
-	const targetPath = path.isAbsolute(candidateFiles[0])
-		? path.normalize(candidateFiles[0])
-		: path.resolve(cwd, candidateFiles[0]);
-
-	let sourceLines: string[];
-	try {
-		const sourceText = fs.readFileSync(targetPath, "utf8").replace(/\r\n/g, "\n");
-		sourceLines = sourceText.split("\n");
-		if (sourceText.endsWith("\n")) sourceLines.pop();
-	} catch {
-		return result;
-	}
+	if (candidateFiles.length === 0 || !outputText || hasOutputRedirection(command)) return result;
 
 	const outputLines = outputText.replace(/\r\n/g, "\n").split("\n");
 	if (outputLines.at(-1) === "") outputLines.pop();
 	if (outputLines.length === 0) return result;
 
-	const matchesRange = (start: number, end: number): boolean => {
+	const matchSubslice = allowSubsliceMatch || candidateFiles.length > 1;
+
+	const verifyFileRange = (targetPath: string, resolveSpan: (totalLines: number) => [number, number] | null): void => {
+		let sourceLines: string[];
+		try {
+			const sourceText = fs.readFileSync(targetPath, "utf8").replace(/\r\n/g, "\n");
+			sourceLines = sourceText.split("\n");
+			if (sourceText.endsWith("\n")) sourceLines.pop();
+		} catch {
+			return;
+		}
+		const span = resolveSpan(sourceLines.length);
+		if (!span) return;
+		const [start, end] = span;
 		if (
 			!Number.isSafeInteger(start) ||
 			!Number.isSafeInteger(end) ||
@@ -508,40 +607,112 @@ export function parsePagingAndDiffOutput(
 			end < start ||
 			end > sourceLines.length
 		) {
-			return false;
+			return;
 		}
 		const expected = sourceLines.slice(start - 1, end);
-		return (
+		if (expected.length === 0) return;
+
+		let matched = false;
+		if (
 			expected.length === outputLines.length &&
 			expected.every((line, index) => line === outputLines[index])
-		);
+		) {
+			matched = true;
+		} else if (matchSubslice && expected.length <= outputLines.length) {
+			// In compound/multi-file output, accept an exact contiguous slice only if at least one non-empty line matches.
+			const hasNonEmpty = expected.some((line) => line.trim().length > 0);
+			if (hasNonEmpty) {
+				for (let offset = 0; offset <= outputLines.length - expected.length; offset++) {
+					let allMatch = true;
+					for (let j = 0; j < expected.length; j++) {
+						if (outputLines[offset + j] !== expected[j]) {
+							allMatch = false;
+							break;
+						}
+					}
+					if (allMatch) {
+						matched = true;
+						break;
+					}
+				}
+			}
+		}
+
+		if (matched) {
+			const existing = result.get(targetPath) ?? [];
+			const merged = new Set(existing);
+			for (let line = start; line <= end; line++) merged.add(line);
+			result.set(targetPath, Array.from(merged).sort((a, b) => a - b));
+		}
 	};
 
-	const headMatch = command.match(/\bhead\b.*?-n\s*(\d+)/i);
-	if (headMatch) {
-		const end = Math.min(parseInt(headMatch[1]!, 10), sourceLines.length);
-		if (end > 0 && matchesRange(1, end)) {
-			result.set(targetPath, Array.from({ length: end }, (_, index) => index + 1));
+	const targetPaths = candidateFiles.map((cand) =>
+		path.isAbsolute(cand) ? path.normalize(cand) : path.resolve(cwd, cand),
+	);
+
+	// head: supports `head -n 20`, `head -n20`, `head --lines=20`, POSIX `head -20`, and default `head` (10 lines)
+	if (/\bhead\b/i.test(command)) {
+		const headExplicit =
+			command.match(/\bhead\b(?:[^|;&\n]*?)(?:-n\s*|--lines[=\s]+)(\d+)/i) ||
+			command.match(/\bhead\b(?:[^|;&\n]*?)\s-(\d+)(?:\s|$)/i);
+		const requested = headExplicit ? parseInt(headExplicit[1]!, 10) : (/\bhead\b[^|;&\n]*?(?:-c|--bytes)\b/i.test(command) ? 0 : 10);
+		if (requested > 0) {
+			for (const targetPath of targetPaths) {
+				verifyFileRange(targetPath, (total) => {
+					const end = Math.min(requested, total);
+					return end > 0 ? [1, end] : null;
+				});
+			}
 		}
 		return result;
 	}
 
-	const tailMatch = command.match(/\btail\b.*?-n\s*(\d+)/i);
-	if (tailMatch) {
-		const count = Math.min(parseInt(tailMatch[1]!, 10), sourceLines.length);
-		const start = sourceLines.length - count + 1;
-		if (count > 0 && matchesRange(start, sourceLines.length)) {
-			result.set(targetPath, Array.from({ length: count }, (_, index) => start + index));
+	// tail: supports `tail -n 20`, `tail -n +20`, `tail --lines=20`, POSIX `tail -20`, and default `tail` (10 lines)
+	if (/\btail\b/i.test(command)) {
+		const tailFromStart = command.match(/\btail\b(?:[^|;&\n]*?)(?:-n\s*|--lines[=\s]+)\+(\d+)/i);
+		if (tailFromStart) {
+			const startLine = parseInt(tailFromStart[1]!, 10);
+			if (startLine >= 1) {
+				for (const targetPath of targetPaths) {
+					verifyFileRange(targetPath, (total) => (startLine <= total ? [startLine, total] : null));
+				}
+			}
+			return result;
+		}
+		const tailExplicit =
+			command.match(/\btail\b(?:[^|;&\n]*?)(?:-n\s*|--lines[=\s]+)(\d+)/i) ||
+			command.match(/\btail\b(?:[^|;&\n]*?)\s-(\d+)(?:\s|$)/i);
+		const requested = tailExplicit ? parseInt(tailExplicit[1]!, 10) : (/\btail\b[^|;&\n]*?(?:-c|--bytes)\b/i.test(command) ? 0 : 10);
+		if (requested > 0) {
+			for (const targetPath of targetPaths) {
+				verifyFileRange(targetPath, (total) => {
+					const count = Math.min(requested, total);
+					return count > 0 ? [total - count + 1, total] : null;
+				});
+			}
 		}
 		return result;
 	}
 
-	const sedMatch = command.match(/\bsed\b.*?-n\s*['"]?(\d+),(\d+)p['"]?/i);
-	if (sedMatch) {
-		const start = parseInt(sedMatch[1]!, 10);
-		const end = parseInt(sedMatch[2]!, 10);
-		if (matchesRange(start, end)) {
-			result.set(targetPath, Array.from({ length: end - start + 1 }, (_, index) => start + index));
+	// sed: supports `sed -n '10,20p'`, `sed -n '10,$p'`, `sed -n '10p'`
+	const sedRangeMatch = command.match(/\bsed\b[^|;&\n]*?-n\s*(?:-e\s*)?['"]?(\d+),(\d+|\$)p['"]?/i);
+	if (sedRangeMatch) {
+		const start = parseInt(sedRangeMatch[1]!, 10);
+		const rawEnd = sedRangeMatch[2]!;
+		for (const targetPath of targetPaths) {
+			verifyFileRange(targetPath, (total) => {
+				const end = rawEnd === "$" ? total : Math.min(parseInt(rawEnd, 10), total);
+				return start >= 1 && end >= start ? [start, end] : null;
+			});
+		}
+		return result;
+	}
+
+	const sedSingleMatch = command.match(/\bsed\b[^|;&\n]*?-n\s*(?:-e\s*)?['"]?(\d+)p['"]?/i);
+	if (sedSingleMatch) {
+		const lineNum = parseInt(sedSingleMatch[1]!, 10);
+		for (const targetPath of targetPaths) {
+			verifyFileRange(targetPath, (total) => (lineNum >= 1 && lineNum <= total ? [lineNum, lineNum] : null));
 		}
 	}
 
@@ -751,6 +922,35 @@ export function loadSessionInspectionState(
 export class EpistemicGuard {
 	private inspectedFilesBySession: Map<string, Map<string, InspectionEvidence>> =
 		new Map();
+	private batchDepthByKey = new Map<string, number>();
+	private batchDirtyKeys = new Set<string>();
+
+	private batchKey(sessionId: string, cwd: string): string {
+		const resolved = path.resolve(cwd);
+		return `${sessionId}\0${process.platform === "win32" ? resolved.toLowerCase() : resolved}`;
+	}
+
+	/** Coalesce multiple evidence writes within one tool call into a single atomic disk flush. */
+	public withBatchPersist<T>(sessionId: string, cwd: string, fn: () => T): T {
+		const key = this.batchKey(sessionId, cwd);
+		this.batchDepthByKey.set(key, (this.batchDepthByKey.get(key) ?? 0) + 1);
+		try {
+			return fn();
+		} finally {
+			const nextDepth = (this.batchDepthByKey.get(key) ?? 1) - 1;
+			if (nextDepth <= 0) {
+				this.batchDepthByKey.delete(key);
+				if (this.batchDirtyKeys.delete(key)) {
+					const evidence = this.inspectedFilesBySession.get(sessionId);
+					if (evidence) {
+						saveSessionInspectionState(sessionId, evidence, cwd);
+					}
+				}
+			} else {
+				this.batchDepthByKey.set(key, nextDepth);
+			}
+		}
+	}
 
 	private resolvePath(filePath: string, cwd = process.cwd()): string {
 		return resolveUserPath(filePath, cwd);
@@ -851,6 +1051,11 @@ export class EpistemicGuard {
 	}
 
 	private persistSessionState(sessionId: string, cwd = process.cwd()): void {
+		const key = this.batchKey(sessionId, cwd);
+		if ((this.batchDepthByKey.get(key) ?? 0) > 0) {
+			this.batchDirtyKeys.add(key);
+			return;
+		}
 		const evidence = this.inspectedFilesBySession.get(sessionId);
 		if (evidence) {
 			saveSessionInspectionState(sessionId, evidence, cwd);
@@ -1011,11 +1216,12 @@ export class EpistemicGuard {
 		files: string[],
 		outputComplete: boolean,
 		outputText = "",
+		isCompound = false,
 	): void {
 		const isPaging = /\b(head|tail|sed)\b/i.test(command);
 		const isCat = /\bcat\b/i.test(command);
 
-		if (isCat) {
+		if (isCat && !hasOutputRedirection(command)) {
 			for (const filePath of files) {
 				try {
 					if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
@@ -1023,7 +1229,7 @@ export class EpistemicGuard {
 						if (
 							(outputComplete && files.length === 1 && outputText === observedContent) ||
 							outputText.trim() === observedContent.trim() ||
-							outputText.includes(observedContent.trim())
+							(observedContent.trim().length > 0 && outputText.includes(observedContent.trim()))
 						) {
 							this.recordFileRead(filePath, sessionId, cwd, observedContent, {
 								coverage: { complete: true, ranges: [] },
@@ -1040,7 +1246,7 @@ export class EpistemicGuard {
 
 		let parsed: GrepParseOutput;
 		if (isPaging) {
-			parsed = parsePagingAndDiffOutput(command, outputText, files, cwd);
+			parsed = parsePagingAndDiffOutput(command, outputText, files, cwd, isCompound);
 		} else {
 			parsed = parseGrepOutput(outputText, files, cwd);
 		}
@@ -1078,39 +1284,42 @@ export class EpistemicGuard {
 		outputComplete = true,
 		outputText = "",
 	): string[] {
-		const files = extractInspectedFilesFromCommand(command, cwd);
-		const isCompound = /[|;&\n><]/.test(command);
-		for (const subCommand of command.split(/[|;&\n]+/)) {
-			const trimmed = subCommand.trim();
-			if (!trimmed) continue;
-			this.recordShellEvidence(
-				trimmed,
-				cwd,
-				sessionId,
-				extractInspectedFilesFromCommand(trimmed, cwd),
-				outputComplete && !isCompound,
-				outputText,
-			);
-		}
-		// Also scan outputText for polyglot compiler/test traces across the
-		// workspace. Paging/search output already has stricter attribution above;
-		// feeding it into the generic grep parser would let synthetic `1:line`
-		// text manufacture read evidence.
-		const isPagingOrSearchOutput = /\b(head|tail|sed|grep|rg)\b/i.test(command);
-		if (!isPagingOrSearchOutput) {
-			const traces = parseGrepOutput(outputText, files, cwd);
-			for (const [filePath, lineNumbers] of traces.entries()) {
-				const ranges = linesToRanges(lineNumbers);
-				if (ranges.length > 0) {
-					this.recordFileRead(filePath, sessionId, cwd, undefined, {
-						coverage: { complete: false, ranges },
-						provenance: "bash",
-						query: command,
-					});
+		return this.withBatchPersist(sessionId, cwd, () => {
+			const files = extractInspectedFilesFromCommand(command, cwd);
+			const isCompound = /[|;&\n><]/.test(command);
+			for (const subCommand of command.split(/[|;&\n]+/)) {
+				const trimmed = subCommand.trim();
+				if (!trimmed) continue;
+				this.recordShellEvidence(
+					trimmed,
+					cwd,
+					sessionId,
+					extractInspectedFilesFromCommand(trimmed, cwd),
+					outputComplete && !isCompound,
+					outputText,
+					isCompound,
+				);
+			}
+			// Also scan outputText for polyglot compiler/test traces across the
+			// workspace. Paging/search output already has stricter attribution above;
+			// feeding it into the generic grep parser would let synthetic `1:line`
+			// text manufacture read evidence.
+			const isPagingOrSearchOutput = /\b(head|tail|sed|grep|rg)\b/i.test(command);
+			if (!isPagingOrSearchOutput) {
+				const traces = parseGrepOutput(outputText, files, cwd);
+				for (const [filePath, lineNumbers] of traces.entries()) {
+					const ranges = linesToRanges(lineNumbers);
+					if (ranges.length > 0) {
+						this.recordFileRead(filePath, sessionId, cwd, undefined, {
+							coverage: { complete: false, ranges },
+							provenance: "bash",
+							query: command,
+						});
+					}
 				}
 			}
-		}
-		return files;
+			return files;
+		});
 	}
 
 	/**
@@ -1218,7 +1427,17 @@ export class EpistemicGuard {
 			return { allowed: true };
 		}
 
-		// 4. Edit operations: Per-Block Hybrid Authorization
+		// 4. Edit operations require actual read evidence first.
+		// Search metadata is useful for navigation but never authorizes mutation,
+		// regardless of how substantial the proposed replacement text is.
+		if (evidence.kind !== "read") {
+			return {
+				allowed: false,
+				reason: `[BLOCKED: Search metadata does not authorize edits -> read({ path: "${relPath}" })]`,
+			};
+		}
+
+		// Per-Block Hybrid Authorization
 		// Each block in a multi-block edit must independently satisfy either:
 		// - Tier 1: its resolved target range is covered by visible read evidence, OR
 		// - Tier 2: its search block is substantive (>=2 lines and >=35 chars, or >=50 chars).
@@ -1342,15 +1561,6 @@ export class EpistemicGuard {
 					return { allowed: true, tier: 1 };
 				}
 			}
-		}
-
-		// Search metadata is useful for navigation but never authorizes mutation,
-		// regardless of how substantial the proposed replacement text is.
-		if (evidence.kind !== "read") {
-			return {
-				allowed: false,
-				reason: `[BLOCKED: Search metadata does not authorize edits -> read({ path: "${relPath}" })]`,
-			};
 		}
 
 		// Tier 2: Substantive unique block authorization

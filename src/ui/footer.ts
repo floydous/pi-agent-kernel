@@ -7,7 +7,7 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getSearchConfig } from "../retrieval/search_config";
-import { loadKernelConfig } from "../config";
+import { loadKernelConfig, type KernelConfig } from "../config";
 import { truncateToWidth, visibleWidth } from "./tui_utils";
 
 export { stripAnsi, truncateToWidth, visibleWidth } from "./tui_utils";
@@ -147,11 +147,12 @@ export function renderFooter(
 	footerData: FooterDataProvider,
 	width: number,
 	searchIndex?: any,
+	config?: KernelConfig,
 ): string[] {
 	const parts: string[] = [];
 	const rawCwd = ctx.sessionManager?.getCwd?.() || ctx.cwd || process.cwd();
-	const config = loadKernelConfig(rawCwd);
-	if (!config.ui.enable_pastel_footer) {
+	const resolvedConfig = config ?? loadKernelConfig(rawCwd);
+	if (!resolvedConfig.ui.enable_pastel_footer) {
 		return [truncateToWidth(formatCwd(rawCwd), width, "...")];
 	}
 

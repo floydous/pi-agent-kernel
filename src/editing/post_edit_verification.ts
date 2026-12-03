@@ -165,8 +165,9 @@ export async function verifyEditedFile(
 	diagnostics?: () => Promise<DiagnosticCheck>,
 	/** The verdict the patch already reached on the written content; skips checking it again. */
 	precomputedSyntax?: VerificationResult,
+	execTimeoutMs?: number,
 ): Promise<PostEditVerification> {
-	const syntax = precomputedSyntax ?? checkSyntax(filePath);
+	const syntax = precomputedSyntax ?? checkSyntax(filePath, execTimeoutMs);
 	if (!syntax.valid) {
 		return {
 			edit: "applied",

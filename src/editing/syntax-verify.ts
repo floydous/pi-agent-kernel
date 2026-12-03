@@ -64,7 +64,7 @@ export function resolveTypeScriptCompiler(): string {
   }
 }
 
-function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
+function validateSyntaxAtPath(resolvedPath: string, timeoutMs = 5000): VerificationResult {
 	if (!fs.existsSync(resolvedPath)) {
 		return { valid: true, status: "clean" };
 	}
@@ -76,7 +76,7 @@ function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
 			try {
 				execFileSync("python", ["-m", "py_compile", resolvedPath], {
 					stdio: "pipe",
-					timeout: 5000,
+					timeout: timeoutMs,
 				});
 			} catch (error: any) {
 				const unavailable = error?.code === "ENOENT" || error?.status === 9009;
@@ -84,7 +84,7 @@ function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
 				try {
 					execFileSync("python3", ["-m", "py_compile", resolvedPath], {
 						stdio: "pipe",
-						timeout: 5000,
+						timeout: timeoutMs,
 					});
 				} catch (fallbackError: any) {
 					if (fallbackError?.code === "ENOENT" || fallbackError?.status === 9009) {
@@ -112,7 +112,7 @@ function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
 			try {
 				execFileSync(nodeExec.bin, ["--check", resolvedPath], {
 					stdio: ["ignore", "pipe", "pipe"],
-					timeout: 5000,
+					timeout: timeoutMs,
 					env: nodeExec.env ? { ...process.env, ...nodeExec.env } : process.env,
 				});
 			} catch (error: any) {
@@ -173,7 +173,7 @@ function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
 			try {
 				execFileSync(nodeExec.bin, [compiler, ...compilerArgs], {
 					stdio: ["ignore", "pipe", "pipe"],
-					timeout: 5000,
+					timeout: timeoutMs,
 					env: nodeExec.env ? { ...process.env, ...nodeExec.env } : process.env,
 				});
 			} catch (error: any) {
@@ -213,7 +213,7 @@ function validateSyntaxAtPath(resolvedPath: string): VerificationResult {
 	}
 }
 
-export function checkSyntax(filePath: string): VerificationResult {
+export function checkSyntax(filePath: string, timeoutMs?: number): VerificationResult {
 	const resolvedPath = path.isAbsolute(filePath)
 		? filePath
 		: path.resolve(process.cwd(), filePath);
@@ -230,7 +230,7 @@ export function checkSyntax(filePath: string): VerificationResult {
 			error: `Syntax validation could not read ${path.basename(resolvedPath)}: ${err.message || String(err)}`,
 		};
 	}
-	return checkSyntaxContent(resolvedPath, content);
+	return checkSyntaxContent(resolvedPath, content, undefined, timeoutMs);
 }
 
 // Checked by their own parser in validateSyntaxAtPath; tree-sitter only speeds up the TypeScript family.
@@ -262,6 +262,7 @@ export function checkSyntaxContent(
 	filePath: string,
 	content: string,
 	original?: string,
+	timeoutMs?: number,
 ): VerificationResult {
 	const resolvedPath = path.isAbsolute(filePath)
 		? filePath
@@ -287,7 +288,7 @@ export function checkSyntaxContent(
 		: [path.extname(resolvedPath) || ".tmp"];
 	let result: VerificationResult | undefined;
 	for (const extension of extensions) {
-		const res = validateCandidate(content, extension);
+		const res = validateCandidate(content, extension, timeoutMs);
 		if (res.valid) return res;
 		result ??= res;
 	}
@@ -295,7 +296,7 @@ export function checkSyntaxContent(
 }
 
 /** Run the file-oriented validators on a temporary copy, so the target is never touched. */
-function validateCandidate(content: string, extension: string): VerificationResult {
+function validateCandidate(content: string, extension: string, timeoutMs?: number): VerificationResult {
 	let tempDir: string | undefined;
 
 	try {
@@ -304,7 +305,7 @@ function validateCandidate(content: string, extension: string): VerificationResu
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), ".pi-agent-kernel-validate-"));
 		const candidatePath = path.join(tempDir, `candidate${extension}`);
 		fs.writeFileSync(candidatePath, content, "utf8");
-		const res = validateSyntaxAtPath(candidatePath);
+		const res = validateSyntaxAtPath(candidatePath, timeoutMs);
 		if (!res.valid && res.error) {
 			// Clean up leaked temporary directory and candidate filenames
 			let cleanErr = res.error

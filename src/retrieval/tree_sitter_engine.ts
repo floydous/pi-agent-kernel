@@ -280,7 +280,11 @@ export class TreeSitterEngine {
 		}
 	}
 
-	public extractTags(filePath: string, content: string): FileTags | null {
+	public extractTags(
+		filePath: string,
+		content: string,
+		options: { includeJsTestBlocks?: boolean; collectReferences?: boolean } = {},
+	): FileTags | null {
 		const ext = path.extname(filePath).toLowerCase();
 		let parser = this.getParser(ext);
 		if (!parser) {
@@ -896,20 +900,72 @@ export class TreeSitterEngine {
 
 			visit(root, false);
 
-			// Extract clean AST identifiers for PageRank graph (skips comments, docstrings, and strings)
-			function collectAstReferences(n: any) {
-				const t = n.type;
-				if (t === "identifier" || t === "property_identifier" || t === "type_identifier" || t === "field_identifier" || t === "word") {
-					const text = n.text;
-					if (text && text.length >= 3 && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(text)) {
-						references.add(text);
+			// For JS/TS test files, extract top-level describe/it/test/suite blocks from the same AST
+			// instead of re-parsing the file in search_chunker.
+			if (options.includeJsTestBlocks && (ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".jsx")) {
+				for (let i = 0; i < root.childCount; i++) {
+					const child = root.child(i);
+					if (child.type !== "expression_statement") continue;
+					let expr = child.firstNamedChild;
+					let callee: any = null;
+					let argsNode: any = null;
+					while (expr && expr.type === "call_expression") {
+						const fn = expr.childForFieldName("function");
+						const args = expr.childForFieldName("arguments");
+						if (args && !argsNode) argsNode = args;
+						if (fn) {
+							callee = fn;
+							if (fn.type === "call_expression") {
+								expr = fn;
+							} else {
+								break;
+							}
+						} else {
+							break;
+						}
 					}
-				}
-				for (const child of n.namedChildren) {
-					collectAstReferences(child);
+					if (!callee) continue;
+					const calleeText = callee.text;
+					const match = calleeText.match(/^(?:(?:suite|describe|context|it|test)(?:\.(?:only|skip|each|todo|concurrent|serial))?)/);
+					if (!match) continue;
+					let title = "";
+					if (argsNode) {
+						for (const arg of argsNode.namedChildren) {
+							if (arg.type === "string" || arg.type === "template_string") {
+								title = arg.text.replace(/^['"`]|['"`]$/g, "");
+								break;
+							}
+						}
+					}
+					const testName = title ? `${match[0]}('${title}')` : match[0];
+					const newlineIdx = content.indexOf("\n", child.startIndex);
+					const firstLine = (newlineIdx === -1 ? content.slice(child.startIndex) : content.slice(child.startIndex, newlineIdx)).trim();
+					definitions.push({
+						name: testName,
+						kind: "test",
+						signature: firstLine.length < 120 ? firstLine : testName,
+						line: child.startPosition.row + 1,
+						endLine: child.endPosition.row + 1,
+					});
 				}
 			}
-			collectAstReferences(root);
+
+			// Extract clean AST identifiers for PageRank graph (skips comments, docstrings, and strings)
+			if (options.collectReferences !== false) {
+				function collectAstReferences(n: any) {
+					const t = n.type;
+					if (t === "identifier" || t === "property_identifier" || t === "type_identifier" || t === "field_identifier" || t === "word") {
+						const text = n.text;
+						if (text && text.length >= 3 && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(text)) {
+							references.add(text);
+						}
+					}
+					for (const child of n.namedChildren) {
+						collectAstReferences(child);
+					}
+				}
+				collectAstReferences(root);
+			}
 			if (ext === ".rs") markRustTests(root, definitions);
 
 			return {

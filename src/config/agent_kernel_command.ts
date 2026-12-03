@@ -43,6 +43,7 @@ export function formatConfigDashboard(cwd: string, config: KernelConfig): string
 		`  • Engine Mode           : ${config.editing.mode} (smart_anchor | standard)`,
 		`  • Read Mode             : ${config.editing.read_mode} (plain | anchored | auto)`,
 		`  • Default Anchors       : ${config.editing.default_anchors ? "true" : "false"}`,
+		`  • Syntax Gate           : ${config.editing.syntax_gate ?? "warn"} (warn | block)`,
 		`  • Fullwidth Dot Normalization : ${config.editing.normalize_fullwidth_dots !== false ? "ENABLED" : "DISABLED"}`,
 		``,
 		`[System & UI]`,
@@ -77,6 +78,7 @@ export function registerAgentKernelCommand(pi: ExtensionAPI, deps: AgentKernelCo
 				{ value: "set epistemic", label: "set epistemic <on|off> - Toggle Epistemic Guard" },
 				{ value: "set editing", label: "set editing <smart_anchor|standard> - Editing engine mode" },
 				{ value: "set read_mode", label: "set read_mode <plain|anchored|auto> - Reading anchor mode" },
+				{ value: "set syntax_gate", label: "set syntax_gate <warn|block> - Post-edit syntax gate behavior" },
 				{ value: "set guidance", label: "set guidance <on|off> - Toggle kernel system prompt guidance" },
 				{ value: "set host_environment", label: "set host_environment <on|off> - Toggle host environment info in system prompt" },
 				{ value: "set pi_docs", label: "set pi_docs <on|off> - Toggle Pi documentation guide in system prompt" },
@@ -176,6 +178,17 @@ export function registerAgentKernelCommand(pi: ExtensionAPI, deps: AgentKernelCo
 							desc = `Read mode set to '${val}'`;
 						} else {
 							ctx.ui?.notify?.("Invalid read mode. Options: plain | anchored | auto", "error");
+							return;
+						}
+						break;
+					}
+					case "syntax_gate":
+					case "syntax-gate": {
+						if (val === "warn" || val === "block") {
+							updates.editing = { syntax_gate: val };
+							desc = `Syntax gate set to '${val}'`;
+						} else {
+							ctx.ui?.notify?.("Invalid syntax gate. Options: warn | block", "error");
 							return;
 						}
 						break;

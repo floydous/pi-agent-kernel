@@ -185,7 +185,7 @@ function preflightFileEdit(
 		if (!preflight.success) {
 			if (preflight.isAmbiguous) {
 				return {
-					error: `[EDIT FAILED] Ambiguous Search Block in '${relPath}': ${preflight.error} Please provide more surrounding context lines to make the match unique.`,
+					error: `[EDIT FAILED] Ambiguous Search Block in '${relPath}': ${preflight.error}`,
 				};
 			}
 			return {
@@ -207,7 +207,7 @@ function preflightFileEdit(
 			if (!preflight.success) {
 				if (preflight.isAmbiguous) {
 					return {
-						error: `[EDIT FAILED] Block ${i + 1}/${edits.length} is ambiguous in '${relPath}': ${preflight.error} Please provide more surrounding context lines.`,
+						error: `[EDIT FAILED] Block ${i + 1}/${edits.length} is ambiguous in '${relPath}': ${preflight.error}`,
 					};
 				}
 				return {
@@ -259,6 +259,7 @@ async function applyPreparedEdit(
 	const editingMode = config?.editing?.mode ?? "smart_anchor";
 	const autoHeal = editingMode !== "standard";
 	const syntaxGate = options.syntaxGate ?? config?.editing?.syntax_gate ?? (editingMode === "standard" ? "block" : "warn");
+	const execTimeoutMs = config?.safety?.exec_timeout_ms;
 	// The syntax check uses tree-sitter when the grammar is loaded (see checkSyntaxContent).
 	await TreeSitterEngine.getInstance().loadLanguages([path.extname(resolvedPath).toLowerCase()]);
 
@@ -269,9 +270,9 @@ async function applyPreparedEdit(
 
 	let patchRes: ReturnType<typeof applySurgicalPatch>;
 	if (isAnchorMode) {
-		patchRes = applySmartAnchorEdits(resolvedPath, anchorBlocks, { syntaxGate });
+		patchRes = applySmartAnchorEdits(resolvedPath, anchorBlocks, { syntaxGate, execTimeoutMs });
 	} else if (hasMultiBlock) {
-		patchRes = applyMultiBlockPatch(resolvedPath, item.edits, { autoHeal, syntaxGate });
+		patchRes = applyMultiBlockPatch(resolvedPath, item.edits, { autoHeal, syntaxGate, execTimeoutMs });
 	} else if (hasSingleBlock) {
 		const singleOpt = {
 			startLine: item.start_line,
@@ -282,6 +283,7 @@ async function applyPreparedEdit(
 			...singleOpt,
 			autoHeal,
 			syntaxGate,
+			execTimeoutMs,
 		});
 	} else {
 		return { success: false, mutated: false, error: `[EDIT ERROR] Must provide either smart anchors or 'search' and 'replace' strings.` };
@@ -313,7 +315,7 @@ async function applyPreparedEdit(
 
 	await deps.invalidateSearchFile?.(ctx.cwd, resolvedPath);
 
-	const verification = await verifyEditedFile(resolvedPath, undefined, patchRes.syntax);
+	const verification = await verifyEditedFile(resolvedPath, undefined, patchRes.syntax, execTimeoutMs);
 
 	const lineSpanSummary = computeLineSpanSummary(prepared, patchRes);
 	const statusText = renderPostEditVerification(verification, undefined, relPath, lineSpanSummary);

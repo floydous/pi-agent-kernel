@@ -38,7 +38,7 @@ export function registerCodeSearchTool(
 				Type.Unsafe<"auto" | "full" | "preview" | "summary">({
 					type: "string",
 					enum: ["auto", "full", "preview", "summary"],
-					description: "Output detail level: 'auto' (adaptive), 'full' (complete chunk bodies), 'preview' (compact snippets), or 'summary' (headers only)",
+					description: "Output detail level: 'auto' (adaptive, recommended), 'full' (complete bodies for top source hits, capped at 12 KB), 'preview' (compact snippets), or 'summary' (headers only)",
 				}),
 			),
 			rrf_k: Type.Optional(
@@ -147,38 +147,41 @@ export function registerCodeSearchTool(
 				hits,
 				query,
 				requestedMode as CodeSearchMode,
+				{ filePattern: params.file_pattern, separateTests: true },
 			);
 			const sessionId = deps.getSessionId(ctx);
 			const hitById = new Map(hits.map((hit) => [hit.chunk.id, hit]));
 			const visibleIds = new Set<string>();
-			for (const range of formatted.visibleRanges) {
-				const hit = hitById.get(range.chunkId);
-				if (!hit) continue;
-				visibleIds.add(range.chunkId);
-				globalEpistemicGuard.recordFileRead(
-					hit.chunk.absolutePath,
-					sessionId,
-					ctx.cwd,
-					undefined,
-					{
-						coverage: {
-							complete: false,
-							ranges: [{ startLine: range.startLine, endLine: range.endLine }],
+			globalEpistemicGuard.withBatchPersist(sessionId, ctx.cwd, () => {
+				for (const range of formatted.visibleRanges) {
+					const hit = hitById.get(range.chunkId);
+					if (!hit) continue;
+					visibleIds.add(range.chunkId);
+					globalEpistemicGuard.recordFileRead(
+						hit.chunk.absolutePath,
+						sessionId,
+						ctx.cwd,
+						undefined,
+						{
+							coverage: {
+								complete: false,
+								ranges: [{ startLine: range.startLine, endLine: range.endLine }],
+							},
+							provenance: "code_search",
+							query,
 						},
-						provenance: "code_search",
-						query,
-					},
-				);
-			}
-			for (const hit of hits) {
-				if (visibleIds.has(hit.chunk.id)) continue;
-				globalEpistemicGuard.recordFileSearched(
-					hit.chunk.absolutePath,
-					sessionId,
-					ctx.cwd,
-					{ coverage: { complete: false, ranges: [] }, provenance: "code_search", query },
-				);
-			}
+					);
+				}
+				for (const hit of hits) {
+					if (visibleIds.has(hit.chunk.id)) continue;
+					globalEpistemicGuard.recordFileSearched(
+						hit.chunk.absolutePath,
+						sessionId,
+						ctx.cwd,
+						{ coverage: { complete: false, ranges: [] }, provenance: "code_search", query },
+					);
+				}
+			});
 
 			return {
 				content: [

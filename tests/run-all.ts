@@ -409,6 +409,11 @@ const suites: TestEntry[] = [
 		key: "engine-switch-notification",
 		loader: () => runSuiteModule(() => import("./extension-lifecycle/engine_switch_notification.test")),
 	},
+	{
+		name: "Hardening & Correctness Regressions",
+		key: "hardening-regressions",
+		loader: () => runSuiteModule(() => import("./audit-verification/hardening_regressions.test")),
+	},
 ];
 
 async function main(): Promise<void> {

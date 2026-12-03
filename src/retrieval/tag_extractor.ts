@@ -165,10 +165,14 @@ function extractBalancedSig(
 }
 
 // Fast AST & Signature tag extractor with multi-line support
-export function extractFileTags(filePath: string, content: string): FileTags {
+export function extractFileTags(
+	filePath: string,
+	content: string,
+	options?: { includeJsTestBlocks?: boolean; collectReferences?: boolean },
+): FileTags {
 	const tsEngine = TreeSitterEngine.getInstance();
 	if (tsEngine.isSupported(filePath)) {
-		const treeTags = tsEngine.extractTags(filePath, content);
+		const treeTags = tsEngine.extractTags(filePath, content, options);
 		if (treeTags) {
 			return treeTags;
 		}

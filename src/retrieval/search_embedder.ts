@@ -14,16 +14,33 @@ export class LocalEmbedder {
 	private config: SearchConfig;
 	private isInitializing = false;
 	private initPromise: Promise<void> | null = null;
+	private lastInitFailureAt = 0;
+	private retryCooldownMs: number;
+	private pipelineLoader?: (config: SearchConfig, onProgress?: (msg: string) => void) => Promise<any>;
 	private queryLruCache = new Map<string, Float32Array>();
 	private static readonly MAX_QUERY_CACHE_ENTRIES = 128;
+	private static readonly DEFAULT_INIT_RETRY_COOLDOWN_MS = 60_000;
 
-	constructor(config?: SearchConfig) {
+	constructor(
+		config?: SearchConfig,
+		options?: {
+			retryCooldownMs?: number;
+			pipelineLoader?: (config: SearchConfig, onProgress?: (msg: string) => void) => Promise<any>;
+		},
+	) {
 		this.config = config || getSearchConfig();
+		this.retryCooldownMs = options?.retryCooldownMs ?? LocalEmbedder.DEFAULT_INIT_RETRY_COOLDOWN_MS;
+		this.pipelineLoader = options?.pipelineLoader;
 	}
 
 	public updateConfig(config: SearchConfig): void {
 		this.config = config;
+		this.lastInitFailureAt = 0;
 		this.queryLruCache.clear();
+	}
+
+	public resetFailureBackoff(): void {
+		this.lastInitFailureAt = 0;
 	}
 
 	public isLoaded(): boolean {
@@ -138,6 +155,9 @@ export class LocalEmbedder {
 			await this.initPromise;
 			return this.extractor !== null;
 		}
+		if (this.lastInitFailureAt > 0 && Date.now() - this.lastInitFailureAt < this.retryCooldownMs) {
+			return false;
+		}
 
 		this.isInitializing = true;
 		this.initPromise = (async () => {
@@ -149,29 +169,33 @@ export class LocalEmbedder {
 					onProgress?.("Downloading embedding weights: 0% (~147 MB)...");
 				}
 
-				// Enforce single-thread CPU constraints to avoid starving system processes
-				process.env.OMP_NUM_THREADS = String(this.config.numThreads || 1);
-				process.env.ORT_INTRA_OP_NUM_THREADS = String(this.config.numThreads || 1);
-				process.env.ORT_INTER_OP_NUM_THREADS = String(this.config.numThreads || 1);
+				if (this.pipelineLoader) {
+					this.extractor = await this.pipelineLoader(this.config, onProgress);
+				} else {
+					// Enforce single-thread CPU constraints to avoid starving system processes
+					process.env.OMP_NUM_THREADS = String(this.config.numThreads || 1);
+					process.env.ORT_INTRA_OP_NUM_THREADS = String(this.config.numThreads || 1);
+					process.env.ORT_INTER_OP_NUM_THREADS = String(this.config.numThreads || 1);
 
-				const { env, pipeline } = await import(
-					"@huggingface/transformers"
-				);
-				if (env && env.backends && env.backends.onnx) {
-					env.backends.onnx.numThreads = this.config.numThreads || 1;
-					env.backends.onnx.logLevel = "warning";
+					const { env, pipeline } = await import(
+						"@huggingface/transformers"
+					);
+					if (env && env.backends && env.backends.onnx) {
+						env.backends.onnx.numThreads = this.config.numThreads || 1;
+						env.backends.onnx.logLevel = "warning";
+					}
+
+					this.extractor = await pipeline("feature-extraction", this.config.modelId, {
+						revision: this.config.modelRevision,
+						dtype: this.config.dtype,
+						progress_callback: (p: any) => {
+							if (p.status === "progress" && p.total && p.loaded) {
+								const pct = Math.round((p.loaded / p.total) * 100);
+								onProgress?.(`Downloading embedding weights: ${pct}%`);
+							}
+						},
+					});
 				}
-
-				this.extractor = await pipeline("feature-extraction", this.config.modelId, {
-					revision: this.config.modelRevision,
-					dtype: this.config.dtype,
-					progress_callback: (p: any) => {
-						if (p.status === "progress" && p.total && p.loaded) {
-							const pct = Math.round((p.loaded / p.total) * 100);
-							onProgress?.(`Downloading embedding weights: ${pct}%`);
-						}
-					},
-				});
 
 				// Clamp the sequence length to bound ONNX activation RAM. Texts are cut to 1,800 chars first; with this
 				// model those take ≤ 980 tokens in all but 3 of 23,000 measured chunks, so 1,024 rarely truncates.
@@ -179,12 +203,17 @@ export class LocalEmbedder {
 					this.extractor.tokenizer.config.model_max_length = 1024;
 				}
 
+				this.lastInitFailureAt = 0;
 				onProgress?.("Embedding model loaded.");
 			} catch (err: any) {
 				console.error("[Search Embedder] Error loading pipeline:", err);
 				this.extractor = null;
+				this.lastInitFailureAt = Date.now();
 			} finally {
 				this.isInitializing = false;
+				if (!this.extractor) {
+					this.initPromise = null;
+				}
 			}
 		})();
 
@@ -323,6 +352,7 @@ export class LocalEmbedder {
 
 		this.extractor = null;
 		this.initPromise = null;
+		this.lastInitFailureAt = 0;
 		this.queryLruCache.clear();
 
 		try {

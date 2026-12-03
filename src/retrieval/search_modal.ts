@@ -244,6 +244,7 @@ export class UnifiedControlModal implements Focusable {
 			if (id === "editing") return !isOverriddenByProject("editing", "mode") && globalRaw.editing?.mode !== undefined;
 			if (id === "read_mode") return !isOverriddenByProject("editing", "read_mode") && globalRaw.editing?.read_mode !== undefined;
 			if (id === "normalize_dots") return !isOverriddenByProject("editing", "normalize_fullwidth_dots") && globalRaw.editing?.normalize_fullwidth_dots !== undefined;
+			if (id === "syntax_gate") return !isOverriddenByProject("editing", "syntax_gate") && globalRaw.editing?.syntax_gate !== undefined;
 			if (id === "guidance") return !isOverriddenByProject("instructions", "enabled") && globalRaw.instructions?.enabled !== undefined;
 			if (id === "host_environment") return !isOverriddenByProject("instructions", "host_environment") && globalRaw.instructions?.host_environment !== undefined;
 			if (id === "pi_docs") return !isOverriddenByProject("instructions", "pi_docs") && globalRaw.instructions?.pi_docs !== undefined;
@@ -337,6 +338,18 @@ export class UnifiedControlModal implements Focusable {
 				descriptions: {
 					enabled: "Fullwidth dot normalization enabled: Converts Unicode fullwidth full stop (U+FF0E '．') to ASCII '.' in edit operations.",
 					disabled: "Fullwidth dot normalization disabled: Preserves Unicode fullwidth full stop verbatim.",
+				},
+			},
+			{
+				category: "Editing Engine",
+				id: "syntax_gate",
+				label: "Post-Edit Syntax Gate",
+				currentValue: currentConfig.editing.syntax_gate ?? "warn",
+				values: ["warn", "block"],
+				isGlobal: checkIsGlobal("syntax_gate"),
+				descriptions: {
+					warn: "Warn mode (default): Applies edits and reports syntax errors immediately in tool output.",
+					block: "Block mode: Rejects edits that fail candidate syntax validation before writing to disk.",
 				},
 			},
 			{
@@ -475,6 +488,8 @@ export class UnifiedControlModal implements Focusable {
 				patch.editing = { read_mode: value as "auto" | "plain" | "anchored" };
 			} else if (id === "normalize_dots") {
 				patch.editing = { normalize_fullwidth_dots: value === "enabled" };
+			} else if (id === "syntax_gate") {
+				patch.editing = { syntax_gate: value as "warn" | "block" };
 			} else if (id === "guidance") {
 				patch.instructions = { enabled: value === "enabled" };
 			} else if (id === "host_environment") {
@@ -500,6 +515,7 @@ export class UnifiedControlModal implements Focusable {
 				case "editing": return { section: "editing", key: "mode" };
 				case "read_mode": return { section: "editing", key: "read_mode" };
 				case "normalize_dots": return { section: "editing", key: "normalize_fullwidth_dots" };
+				case "syntax_gate": return { section: "editing", key: "syntax_gate" };
 				case "guidance": return { section: "instructions", key: "enabled" };
 				case "host_environment": return { section: "instructions", key: "host_environment" };
 				case "pi_docs": return { section: "instructions", key: "pi_docs" };

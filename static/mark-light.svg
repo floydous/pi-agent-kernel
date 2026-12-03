@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 52" width="64" height="52" role="img" aria-label="pi-agent-kernel mark">
+  <!-- Geometric crossbar -->
+  <path d="M10 10 H54 V16.5 H10 Z" fill="#0f172a"/>
+  <!-- Left stem -->
+  <path d="M18 19 H25 V43 H18 Z" fill="#0f172a"/>
+  <!-- Right stem -->
+  <path d="M37 19 H44 V43 H37 Z" fill="#0f172a"/>
+  <!-- Precision terminal cursor block -->
+  <rect x="47" y="36" width="7" height="7" fill="#15803d"/>
+</svg>

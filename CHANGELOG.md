@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.6.2] - 2026-12-03
+
+### Added
+
+- **`syntax_gate` CLI & Settings Modal Support**: Exposed `editing.syntax_gate` (`warn`, `block`, `off`) in `/agent-kernel set syntax_gate`, the `/agent-kernel` Kernel Settings tab, and `config.example.toml`.
+- **Hardening & Correctness Regression Suite**: Added `tests/audit-verification/hardening_regressions.test.ts` covering Epistemic Guard Tier-2 search-only blocks, shell paging/redirection parsing, atomic evidence batching, cached footer/`/pi-docs` config, warm-start snapshot reuse, embedder retry cooldown, edit ambiguity line numbers, `read` argument coercion, `code_search` budget caps, and single-parse JS/TS test chunking.
+
+### Changed
+
+- **Host-Provided Peer Dependencies**: Moved `typebox` out of `dependencies` and declared `@earendil-works/pi-coding-agent` and `typebox` in `peerDependencies` with `"*"` ranges (keeping `typebox` in `devDependencies` for local development and tests) to satisfy Pi's extension loader and prevent duplicate runtime modules.
+- **Bounded `code_search` `mode: "full"` Output**: Capped `code_search` `mode: "full"` output at 12 KB (`FULL_OUTPUT_BUDGET`) and summarized bonus `separateTests` test hits in `mode: "full"` when tests are not targeted.
+- **Single-Pass JS/TS Test Chunking & Warm-Start Indexing**: Moved JS/TS test block extraction into `TreeSitterEngine.extractTags()` under a `finally { tree.delete(); }` guard (eliminating duplicate parsing and WASM tree leaks), skipped unused AST reference collection during chunking, reused warm-start search snapshots, wrote compact `index.json`, and updated `fileBytes` incrementally in `updateFile()`.
+- **README Refresh**: Updated `README.md` with light and dark brand marks (`static/mark-light.svg`, `static/mark-dark.svg`) and a refreshed layout.
+
+### Fixed
+
+- **Epistemic Guard & Shell Evidence Parsing**: Prevented search-only evidence from bypassing Tier-2 edit checks, hardened shell flag, POSIX `head`/`tail`, compound `sed`, and redirection parsing, and batched multi-file evidence persistence atomically via `withBatchPersist`.
+- **`code_search` `mixed`-Mode Header Clipping**: Subtracted the `mixed`-mode header prefix length from the 8 KB `AUTO_OUTPUT_BUDGET` before budgeting so `decorateResult()` no longer clips trailing summaries and wipes intact preview `visibleRanges`.
+- **Edit, Read, Verification, and Embedder Resilience**: Reported candidate line numbers on ambiguous edit matches, coerced stringified numeric `offset`/`limit` in `read` `prepareArguments()`, plumbed `exec_timeout_ms` into post-edit syntax verification, used cached trusted config in footer rendering and `/pi-docs`, and reset `LocalEmbedder`'s `initPromise` with a retry cooldown after initialization failures.
+
 ## [0.6.1] - 2026-11-21
 
 ### Added

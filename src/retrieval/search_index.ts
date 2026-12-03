@@ -60,6 +60,8 @@ interface PersistedIndexSnapshot {
 	chunkFiles: Map<string, string>;
 	ignoreConfigHashes: Map<string, string>;
 	staleFiles: Set<string>;
+	freshnessSnapshots: Map<string, FreshnessSnapshot>;
+	fileBytes: Map<string, number>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -228,6 +230,8 @@ export function validatePersistedIndex(
 
 	const validatedChunks: CodeChunk[] = [];
 	const staleFiles = new Set<string>();
+	const freshnessSnapshots = new Map<string, FreshnessSnapshot>();
+	const fileBytes = new Map<string, number>();
 	let validatedWorkspaceBytes = 0;
 	for (const [filePath, expectedHash] of fileHashes) {
 		const fileChunks = chunksByFile.get(filePath) || [];
@@ -298,7 +302,8 @@ export function validatePersistedIndex(
 			if (descriptor !== undefined) fs.closeSync(descriptor);
 		}
 
-		validatedWorkspaceBytes += Buffer.byteLength(source, "utf8");
+		const sourceBytes = Buffer.byteLength(source, "utf8");
+		validatedWorkspaceBytes += sourceBytes;
 		if (validatedWorkspaceBytes > MAX_INDEX_WORKSPACE_BYTES) {
 			throw new Error("Persisted workspace exceeds index size limit");
 		}
@@ -322,6 +327,8 @@ export function validatePersistedIndex(
 			chunk.absolutePath = absolutePath;
 			validatedChunks.push(chunk);
 		}
+		freshnessSnapshots.set(filePath, freshnessSnapshot(sourceStat, expectedHash, sourceBytes));
+		fileBytes.set(filePath, sourceBytes);
 	}
 
 	const ignoreConfigHashes = new Map<string, string>();
@@ -341,7 +348,16 @@ export function validatePersistedIndex(
 		}
 	}
 
-	return { chunks: validatedChunks, fileHashes, chunkHashes, chunkFiles, ignoreConfigHashes, staleFiles };
+	return {
+		chunks: validatedChunks,
+		fileHashes,
+		chunkHashes,
+		chunkFiles,
+		ignoreConfigHashes,
+		staleFiles,
+		freshnessSnapshots,
+		fileBytes,
+	};
 }
 
 export interface SearchHit {
@@ -431,6 +447,7 @@ export class HybridSearchIndex {
 	/** relPath -> hash of content skipped by MAX_INDEX_CHUNKS; freshness checks cannot count chunks, so they match this. */
 	private chunkCapSkips = new Map<string, string>();
 	private freshnessSnapshots = new Map<string, FreshnessSnapshot>();
+	private fileBytes = new Map<string, number>();
 	private walkCache = new WorkspaceWalkCache();
 	/** Every indexable file of the last walk, in priority order (up to MAX_WALK_FILES), for coverage reporting. */
 	private walkedFiles: readonly RankedFile[] = [];
@@ -724,6 +741,8 @@ export class HybridSearchIndex {
 			this.ignoreConfigHashes.clear();
 			this.vectors.clear();
 			this.persistedVectorCaches = [];
+			this.freshnessSnapshots.clear();
+			this.fileBytes.clear();
 
 			for (const chunk of validated.chunks) {
 				if (this.isPathExcluded(chunk.filePath)) continue;
@@ -734,6 +753,14 @@ export class HybridSearchIndex {
 			for (const [file, hash] of validated.fileHashes) {
 				if (this.isPathExcluded(file)) continue;
 				this.fileHashes.set(file, hash);
+			}
+			for (const [file, snapshot] of validated.freshnessSnapshots) {
+				if (this.isPathExcluded(file)) continue;
+				this.freshnessSnapshots.set(file, snapshot);
+			}
+			for (const [file, bytes] of validated.fileBytes) {
+				if (this.isPathExcluded(file)) continue;
+				this.fileBytes.set(file, bytes);
 			}
 			for (const [file, hash] of validated.ignoreConfigHashes) {
 				this.ignoreConfigHashes.set(file, hash);
@@ -847,7 +874,7 @@ export class HybridSearchIndex {
 
 			writeFileSyncAtomic(
 				this.getIndexFilePath(),
-				JSON.stringify(indexData, null, 2),
+				JSON.stringify(indexData),
 			);
 		} catch (err) {
 			console.error("[Search Index] Failed saving cache:", err);
@@ -1130,6 +1157,9 @@ export class HybridSearchIndex {
 		if (this.config.effectiveProfile === "off") {
 			return { chunkCount: 0, fileCount: 0, indexedCount: 0 };
 		}
+		if (forceReindex) {
+			this.embedder.resetFailureBackoff();
+		}
 		if (signal?.aborted || this.generation !== syncGeneration) {
 			return { chunkCount: this.chunks.size, fileCount: this.fileHashes.size, indexedCount: 0 };
 		}
@@ -1171,6 +1201,36 @@ export class HybridSearchIndex {
 					continue;
 				}
 				try {
+					// Fast path: reuse verified chunks/hash from loadFromDisk() or a prior sync
+					// when the file's non-racy stat snapshot is unchanged.
+					if (!forceReindex) {
+						const known = this.freshnessSnapshots.get(relPath);
+						if (known && !known.racy) {
+							const currentStat = fs.lstatSync(absPath);
+							if (currentStat.isFile() && sameFileSnapshot(known.stats, currentStat)) {
+								if (currentStat.size > MAX_INDEX_FILE_BYTES || workspaceBytes + known.bytes > MAX_INDEX_WORKSPACE_BYTES) {
+									this.skippedOversizedFiles.add(relPath);
+									continue;
+								}
+								const cachedIds = this.fileHashes.get(relPath) === known.hash
+									? this.chunks.idsForFile(relPath)
+									: [];
+								if (cachedIds.length > 0) {
+									const chunks = cachedIds.map((id) => this.chunks.get(id)!);
+									if (workspaceChunks + chunks.length > MAX_INDEX_CHUNKS) {
+										this.skippedOversizedFiles.add(relPath);
+										this.chunkCapSkips.set(relPath, known.hash);
+										continue;
+									}
+									workspaceBytes += known.bytes;
+									workspaceChunks += chunks.length;
+									selectedFiles.set(relPath, { absPath, hash: known.hash, chunks });
+									this.fileBytes.set(relPath, known.bytes);
+									continue;
+								}
+							}
+						}
+					}
 					const stat = fs.statSync(absPath);
 					if (!stat.isFile() || stat.size > MAX_INDEX_FILE_BYTES) {
 						this.skippedOversizedFiles.add(relPath);
@@ -1222,6 +1282,7 @@ export class HybridSearchIndex {
 					workspaceBytes += actualBytes;
 					workspaceChunks += chunks.length;
 					selectedFiles.set(relPath, { absPath, hash, chunks });
+					this.fileBytes.set(relPath, actualBytes);
 					this.freshnessSnapshots.set(relPath, freshnessSnapshot(opened, hash, actualBytes));
 				} catch (error) {
 					kernelDebug(error);
@@ -1257,6 +1318,8 @@ export class HybridSearchIndex {
 			for (const delPath of filesToDelete) {
 				this.bm25.removeFile(delPath);
 				this.fileHashes.delete(delPath);
+				this.fileBytes.delete(delPath);
+				this.freshnessSnapshots.delete(delPath);
 				this.deleteFileChunks(delPath);
 			}
 			if (filesToDelete.length > 0) {
@@ -1383,6 +1446,8 @@ export class HybridSearchIndex {
 	private removeIndexedFile(relPath: string): void {
 		this.bm25.removeFile(relPath);
 		this.fileHashes.delete(relPath);
+		this.fileBytes.delete(relPath);
+		this.freshnessSnapshots.delete(relPath);
 		this.deleteFileChunks(relPath);
 	}
 
@@ -1443,9 +1508,7 @@ export class HybridSearchIndex {
 			// Check if file was deleted
 			if (!fs.existsSync(resolvedPath)) {
 				if (this.fileGenerations.get(relPath) !== currentGen) return;
-				this.bm25.removeFile(relPath);
-				this.fileHashes.delete(relPath);
-				this.deleteFileChunks(relPath);
+				this.removeIndexedFile(relPath);
 				this.dirtyFiles.delete(relPath);
 				this.bm25.recalculateStats();
 				this.scheduleDebouncedSave();
@@ -1454,6 +1517,8 @@ export class HybridSearchIndex {
 
 			// Read file content with bounded allocation and TOCTOU protection
 			let content: string;
+			let opened: fs.Stats;
+			let actualBytes: number;
 			try {
 				const stat = fs.statSync(resolvedPath);
 				if (!stat.isFile() || stat.size > MAX_INDEX_FILE_BYTES) {
@@ -1466,9 +1531,17 @@ export class HybridSearchIndex {
 				let workspaceBytes = 0;
 				for (const indexedPath of this.fileHashes.keys()) {
 					if (indexedPath === relPath) continue;
+					const tracked = this.fileBytes.get(indexedPath);
+					if (tracked !== undefined) {
+						workspaceBytes += tracked;
+						continue;
+					}
 					try {
 						const indexedStat = fs.statSync(path.join(this.cwd, indexedPath));
-						if (indexedStat.isFile()) workspaceBytes += indexedStat.size;
+						if (indexedStat.isFile()) {
+							this.fileBytes.set(indexedPath, indexedStat.size);
+							workspaceBytes += indexedStat.size;
+						}
 					} catch {}
 				}
 				if (workspaceBytes + stat.size > MAX_INDEX_WORKSPACE_BYTES) {
@@ -1479,7 +1552,6 @@ export class HybridSearchIndex {
 					return;
 				}
 				const descriptor = fs.openSync(resolvedPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-				let opened: fs.Stats;
 				try {
 					opened = fs.fstatSync(descriptor);
 					if (!opened.isFile() || opened.size > MAX_INDEX_FILE_BYTES) throw new Error(`Invalid workspace file: ${relPath}`);
@@ -1491,7 +1563,8 @@ export class HybridSearchIndex {
 				if (!sameFileSnapshot(opened, afterRead)) {
 					throw new Error(`Workspace file changed while reading: ${relPath}`);
 				}
-				if (Buffer.byteLength(content, "utf8") > MAX_INDEX_FILE_BYTES) {
+				actualBytes = Buffer.byteLength(content, "utf8");
+				if (actualBytes > MAX_INDEX_FILE_BYTES || workspaceBytes + actualBytes > MAX_INDEX_WORKSPACE_BYTES) {
 					this.skippedOversizedFiles.add(relPath);
 					this.removeIndexedFile(relPath);
 					this.dirtyFiles.delete(relPath);
@@ -1502,9 +1575,7 @@ export class HybridSearchIndex {
 				if (err?.code === "ENOENT") {
 					// File was removed concurrently between existsSync and readFileSync
 					if (this.fileGenerations.get(relPath) !== currentGen) return;
-					this.bm25.removeFile(relPath);
-					this.fileHashes.delete(relPath);
-					this.deleteFileChunks(relPath);
+					this.removeIndexedFile(relPath);
 					this.dirtyFiles.delete(relPath);
 					this.bm25.recalculateStats();
 					this.scheduleDebouncedSave();
@@ -1522,6 +1593,8 @@ export class HybridSearchIndex {
 				return Boolean(vector && vector.length === this.config.matryoshkaDim);
 			});
 			if (this.fileHashes.get(relPath) === fileHash && !this.dirtyFiles.has(relPath) && fileVectorsReady) {
+				this.fileBytes.set(relPath, actualBytes);
+				this.freshnessSnapshots.set(relPath, freshnessSnapshot(opened, fileHash, actualBytes));
 				return;
 			}
 
@@ -1547,24 +1620,25 @@ export class HybridSearchIndex {
 			}
 			this.skippedOversizedFiles.delete(relPath);
 			this.chunkCapSkips.delete(relPath);
-			// Map content hash -> vector from existing chunks
-			const hashToVector = new Map<string, Float32Array>();
-			for (const chunk of this.chunks.values()) {
-				const vec = this.vectors.get(chunk.id);
-				if (vec && vec.length === this.config.matryoshkaDim) {
-					hashToVector.set(chunk.hash, vec);
-				}
-			}
 
 			const newVectors = new Map<string, Float32Array>();
 			const missingChunks: CodeChunk[] = [];
-
-			for (const chunk of newChunks) {
-				const reused = hashToVector.get(chunk.hash);
-				if (reused) {
-					newVectors.set(chunk.id, reused);
-				} else if (wantsVectors) {
-					missingChunks.push(chunk);
+			if (wantsVectors) {
+				// Map content hash -> vector from existing chunks
+				const hashToVector = new Map<string, Float32Array>();
+				for (const chunk of this.chunks.values()) {
+					const vec = this.vectors.get(chunk.id);
+					if (vec && vec.length === this.config.matryoshkaDim) {
+						hashToVector.set(chunk.hash, vec);
+					}
+				}
+				for (const chunk of newChunks) {
+					const reused = hashToVector.get(chunk.hash);
+					if (reused) {
+						newVectors.set(chunk.id, reused);
+					} else {
+						missingChunks.push(chunk);
+					}
 				}
 			}
 
@@ -1597,6 +1671,8 @@ export class HybridSearchIndex {
 			this.deleteFileChunks(relPath);
 
 			this.fileHashes.set(relPath, fileHash);
+			this.fileBytes.set(relPath, actualBytes);
+			this.freshnessSnapshots.set(relPath, freshnessSnapshot(opened, fileHash, actualBytes));
 			for (const chunk of newChunks) {
 				this.chunks.set(chunk.id, chunk);
 				this.bm25.addChunk(chunk);
@@ -1640,6 +1716,8 @@ export class HybridSearchIndex {
 		) return;
 		this.bm25.removeFile(relPath);
 		this.fileHashes.delete(relPath);
+		this.fileBytes.delete(relPath);
+		this.freshnessSnapshots.delete(relPath);
 		this.deleteFileChunks(relPath);
 		this.bm25.recalculateStats();
 		this.generation++;

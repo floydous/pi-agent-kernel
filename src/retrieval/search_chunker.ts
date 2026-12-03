@@ -3,7 +3,6 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { walkWorkspaceFiles, DEFAULT_IGNORED_DIRS, type WorkspaceWalkCache } from "./workspace_walker";
 import { extractFileTags, isTestPath, SymbolDef } from "./tag_extractor";
-import { TreeSitterEngine } from "./tree_sitter_engine";
 import { chunkHtmlFile } from "./html_chunker";
 
 export interface CodeChunk {
@@ -93,71 +92,12 @@ export function chunkFile(rootDir: string, filePath: string, content?: string): 
 
 	const chunks: CodeChunk[] = [];
 
-	// 1. Extract AST symbols using extractFileTags
-	const tags = extractFileTags(absPath, fileContent);
+	// 1. Extract AST symbols (and top-level JS/TS test blocks for test files) in a single parse.
+	const tags = extractFileTags(absPath, fileContent, {
+		includeJsTestBlocks: isTestPath(relPath),
+		collectReferences: false,
+	});
 	const defs = [...tags.definitions];
-
-	// For test files (.test., .spec., /test/, /tests/), also extract top-level test blocks (describe/it/test/suite)
-	// so test cases and assertions are indexed by code_search.
-	if (isTestPath(relPath) && (ext === ".ts" || ext === ".tsx" || ext === ".js" || ext === ".jsx")) {
-		const tsEngine = TreeSitterEngine.getInstance();
-		const parser = tsEngine.getParser(ext);
-		if (parser) {
-			try {
-				const tree = parser.parse(fileContent);
-				const root = tree.rootNode;
-				for (let i = 0; i < root.childCount; i++) {
-					const child = root.child(i);
-					if (child.type === "expression_statement") {
-						let expr = child.firstNamedChild;
-						let callee: any = null;
-						let argsNode: any = null;
-						while (expr && expr.type === "call_expression") {
-							const fn = expr.childForFieldName("function");
-							const args = expr.childForFieldName("arguments");
-							if (args && !argsNode) argsNode = args;
-							if (fn) {
-								callee = fn;
-								if (fn.type === "call_expression") {
-									expr = fn;
-								} else {
-									break;
-								}
-							} else {
-								break;
-							}
-						}
-						if (callee) {
-							const calleeText = callee.text;
-							const match = calleeText.match(/^(?:(?:suite|describe|context|it|test)(?:\.(?:only|skip|each|todo|concurrent|serial))?)/);
-							if (match) {
-								let title = "";
-								if (argsNode) {
-									for (const arg of argsNode.namedChildren) {
-										if (arg.type === "string" || arg.type === "template_string") {
-											title = arg.text.replace(/^['"`]|['"`]$/g, "");
-											break;
-										}
-									}
-								}
-								const testName = title ? `${match[0]}('${title}')` : match[0];
-								const firstLine = fileContent.slice(child.startIndex, fileContent.indexOf("\n", child.startIndex)).trim();
-								defs.push({
-									name: testName,
-									kind: "test",
-									signature: firstLine.length < 120 ? firstLine : testName,
-									line: child.startPosition.row + 1,
-									endLine: child.endPosition.row + 1,
-								});
-							}
-						}
-					}
-				}
-			} catch {
-				// Tree-sitter parsing is best-effort fallback
-			}
-		}
-	}
 
 	defs.sort((a, b) => a.line - b.line);
 

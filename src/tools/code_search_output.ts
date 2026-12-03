@@ -1,12 +1,15 @@
 import * as path from "node:path";
 import type { SearchHit } from "../retrieval/search_index";
 import { tokenizeCode } from "../retrieval/search_bm25";
+import { isTestPath } from "../retrieval/tag_extractor";
 
 export const CODE_SEARCH_MODES = ["auto", "full", "preview", "summary"] as const;
 export type CodeSearchMode = (typeof CODE_SEARCH_MODES)[number];
 
 /** Maximum automatic response size in characters (before the tool footer). */
 export const AUTO_OUTPUT_BUDGET = 8_000;
+/** Hard safety cap in characters for explicit `mode: "full"` responses. */
+export const FULL_OUTPUT_BUDGET = 12_000;
 
 const PREVIEW_LINE_LIMIT = 12;
 const PREVIEW_CHAR_LIMIT = 1_400;
@@ -139,6 +142,7 @@ interface BudgetEntry {
 function applyBudget(
 	entries: BudgetEntry[],
 	budget: number,
+	omissionHint: "full" | "read" = "full",
 ): { text: string; truncated: boolean; visibleRanges: VisibleCodeRange[] } {
 	const selected: string[] = [];
 	const visibleRanges: VisibleCodeRange[] = [];
@@ -174,7 +178,9 @@ function applyBudget(
 	}
 
 	if (omitted > 0) {
-		const notice = `... ${omitted} additional match${omitted === 1 ? "" : "es"} omitted; use mode: "full" or a narrower query to inspect them ...`;
+		const notice = omissionHint === "read"
+			? `... ${omitted} additional match${omitted === 1 ? "" : "es"} omitted (output cap); use read({ path, offset, limit }) or a narrower query to inspect them ...`
+			: `... ${omitted} additional match${omitted === 1 ? "" : "es"} omitted; use mode: "full" or a narrower query to inspect them ...`;
 		const separator = selected.length > 0 ? "\n\n" : "";
 		const remaining = Math.max(0, budget - used - separator.length);
 		if (remaining > 0) {
@@ -200,6 +206,11 @@ function resolveAutoMode(hits: SearchHit[]): Exclude<CodeSearchMode, "auto"> | "
  * response. Automatic mode is context-preserving: it previews a small number
  * of top hits, summarizes the rest, and enforces a total response budget.
  */
+function mixedPrefix(hitCount: number): string {
+	const previewCount = Math.min(AUTO_PREVIEW_HIT_LIMIT, hitCount);
+	return `${hitCount} matches returned; first ${previewCount} shown as previews, remaining ${hitCount - previewCount} summarized.\n\n`;
+}
+
 function decorateResult(
 	result: FormattedCodeSearchResults,
 	requestedMode: CodeSearchMode,
@@ -209,10 +220,7 @@ function decorateResult(
 		return result;
 	}
 
-	const notice = result.mode === "mixed"
-		? `${hitCount} matches returned; first ${Math.min(AUTO_PREVIEW_HIT_LIMIT, hitCount)} shown as previews, remaining ${hitCount - Math.min(AUTO_PREVIEW_HIT_LIMIT, hitCount)} summarized.`
-		: "";
-	const prefix = notice ? `${notice}\n\n` : "";
+	const prefix = result.mode === "mixed" ? mixedPrefix(hitCount) : "";
 	const available = Math.max(0, AUTO_OUTPUT_BUDGET - prefix.length);
 	const boundedText = clipToBudget(result.text, available);
 	const finalClipped = boundedText.length < result.text.length;
@@ -224,19 +232,50 @@ function decorateResult(
 	};
 }
 
+export interface FormatCodeSearchOptions {
+	filePattern?: string;
+	separateTests?: boolean;
+}
+
 /**
- * Format search hits for the model. Explicit full mode preserves the legacy
- * response. Automatic mode is context-preserving: it previews a small number
- * of top hits, summarizes the rest, and enforces a total response budget.
+ * Format search hits for the model. Explicit full mode renders complete bodies
+ * up to FULL_OUTPUT_BUDGET and summarizes appended bonus test hits when tests
+ * were not targeted. Automatic mode previews top hits and summarizes the rest
+ * within AUTO_OUTPUT_BUDGET.
  */
 export function formatCodeSearchResults(
 	hits: SearchHit[],
 	query: string,
 	requestedMode: CodeSearchMode = "auto",
+	options: FormatCodeSearchOptions = {},
 ): FormattedCodeSearchResults {
 	const autoMode = requestedMode === "auto" ? resolveAutoMode(hits) : requestedMode;
 
 	if (autoMode === "full") {
+		if (requestedMode === "full") {
+			const targetsTests =
+				/\b(tests?|specs?)\b/i.test(query) ||
+				/test|spec/i.test(options.filePattern ?? "");
+			const summarizeBonusTests = Boolean(options.separateTests && !targetsTests);
+			const entries: BudgetEntry[] = hits.map((hit) => {
+				const isBonusTest =
+					summarizeBonusTests &&
+					(isTestPath(hit.chunk.filePath) || hit.chunk.kind === "test");
+				if (isBonusTest) {
+					return { text: summaryHit(hit) };
+				}
+				return {
+					text: fullHit(hit),
+					visibleRange: {
+						chunkId: hit.chunk.id,
+						startLine: hit.chunk.startLine,
+						endLine: hit.chunk.endLine,
+					},
+				};
+			});
+			const bounded = applyBudget(entries, FULL_OUTPUT_BUDGET, "read");
+			return { ...bounded, mode: "full" };
+		}
 		return decorateResult(
 			{
 				text: hits.map(fullHit).join("\n\n"),
@@ -277,6 +316,7 @@ export function formatCodeSearchResults(
 	const remainingSummary = hits
 		.slice(AUTO_PREVIEW_HIT_LIMIT)
 		.map((hit) => ({ text: summaryHit(hit) }));
-	const bounded = applyBudget([...topPreview, ...remainingSummary], AUTO_OUTPUT_BUDGET);
+	const mixedBudget = Math.max(0, AUTO_OUTPUT_BUDGET - mixedPrefix(hits.length).length);
+	const bounded = applyBudget([...topPreview, ...remainingSummary], mixedBudget);
 	return decorateResult({ ...bounded, mode: "mixed" }, requestedMode, hits.length);
 }

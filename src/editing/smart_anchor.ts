@@ -308,7 +308,7 @@ export function preflightSmartAnchorEdits(
 export function applySmartAnchorEdits(
 	filePath: string,
 	edits: SmartAnchorEditBlock[],
-	options: { syntaxGate?: "warn" | "block" } = {},
+	options: { syntaxGate?: "warn" | "block"; execTimeoutMs?: number } = {},
 ): PatchResult {
 	const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(filePath);
 	if (!fs.existsSync(resolvedPath)) {
@@ -365,7 +365,7 @@ export function applySmartAnchorEdits(
 		: candidateContentNorm;
 
 	// Syntax validation gate
-	const syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent);
+	const syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent, options.execTimeoutMs);
 	if (!syntax.valid && options.syntaxGate !== "warn") {
 		return {
 			success: false,

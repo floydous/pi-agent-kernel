@@ -3,10 +3,11 @@
 # All fields are optional; defaults apply when omitted.
 
 [retrieval]
-# "auto" (VPS=lean, laptop=hybrid, desktop=full), "lean" (BM25 only),
-# "hybrid" (BM25 + 256d vectors), "full" (768d dense vectors), or "off"
+# "lean" (BM25 only, default), "full" (BM25 + 768d embeddings),
+# "auto" (lean below 4 CPU cores, full otherwise), or "off"
 default_profile = "lean"
 max_search_results = 5
+excluded_paths = []
 
 [safety]
 enable_epistemic_guard = true
@@ -17,8 +18,9 @@ exec_timeout_ms = 5000
 
 [editing]
 mode = "smart_anchor"
-default_anchors = true
-read_mode = "auto"
+default_anchors = false
+read_mode = "plain"
+syntax_gate = "warn"
 normalize_fullwidth_dots = true
 
 [ui]
@@ -27,3 +29,4 @@ enable_pastel_footer = true
 [instructions]
 enabled = true
 pi_docs = true
+host_environment = true

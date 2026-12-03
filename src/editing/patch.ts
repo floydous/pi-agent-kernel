@@ -202,11 +202,13 @@ function applySingleBlock(
 				targetRange: lineRangeFromOffsets(contentNorm, start, searchNorm.length),
 			};
 		}
+		const matchLines = exactMatches.map((offset) => contentNorm.slice(0, offset).split("\n").length);
+		const shownLines = matchLines.slice(0, 5).join(", ") + (matchLines.length > 5 ? `, +${matchLines.length - 5} more` : "");
 		return {
 			success: false,
 			newContent: content,
 			strategy: "none",
-			error: `SEARCH block is ambiguous: found ${exactMatches.length} exact matches.`,
+			error: `SEARCH block is ambiguous: found ${exactMatches.length} exact matches (lines ${shownLines}). Pass line_hint or include more surrounding context.`,
 		};
 	}
 
@@ -275,11 +277,13 @@ function applySingleBlock(
 				},
 			};
 		}
+		const matchLines = normalizedMatches.map((idx) => idx + 1);
+		const shownLines = matchLines.slice(0, 5).join(", ") + (matchLines.length > 5 ? `, +${matchLines.length - 5} more` : "");
 		return {
 			success: false,
 			newContent: content,
 			strategy: "none",
-			error: `SEARCH block is ambiguous: found ${normalizedMatches.length} whitespace-normalized matches.`,
+			error: `SEARCH block is ambiguous: found ${normalizedMatches.length} whitespace-normalized matches (lines ${shownLines}). Pass line_hint or include more surrounding context.`,
 		};
 	}
 
@@ -308,7 +312,7 @@ function applySingleBlock(
 				success: false,
 				newContent: content,
 				strategy: "none",
-				error: `SEARCH block is ambiguous: fuzzy candidates are too close (${(best.score * 100).toFixed(1)}% best).`,
+				error: `SEARCH block is ambiguous: fuzzy candidates are too close (${(best.score * 100).toFixed(1)}% best; lines ${best.index + 1}, ${second.index + 1}). Pass line_hint or include more surrounding context.`,
 			};
 		}
 		return {
@@ -468,6 +472,7 @@ export function applySurgicalPatch(
 		line_hint?: number;
 		autoHeal?: boolean;
 		syntaxGate?: "warn" | "block";
+		execTimeoutMs?: number;
 	},
 ): PatchResult {
 	const resolvedPath = resolvePatchPath(filePath);
@@ -486,7 +491,7 @@ export function applySurgicalPatch(
 	}
 
 	let candidateContent = result.newContent;
-	let syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent);
+	let syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent, options?.execTimeoutMs);
 	let autoHealed = false;
 
 	// Delimiter & Bracket Auto-Healing:
@@ -496,7 +501,7 @@ export function applySurgicalPatch(
 			const healedJson = healJsonContent(candidateContent);
 			if (healedJson) {
 				candidateContent = healedJson;
-				syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent);
+				syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent, options?.execTimeoutMs);
 				autoHealed = syntax.valid;
 			}
 		} else if (options?.autoHeal !== false) {
@@ -507,7 +512,7 @@ export function applySurgicalPatch(
 				const retryReplace = replace + appendDelims;
 				const reResult = applySingleBlock(originalContent, search, retryReplace, options);
 				if (reResult.success) {
-					const reSyntax = checkSyntaxContent(resolvedPath, reResult.newContent, originalContent);
+					const reSyntax = checkSyntaxContent(resolvedPath, reResult.newContent, originalContent, options?.execTimeoutMs);
 					if (reSyntax.valid) {
 						candidateContent = reResult.newContent;
 						syntax = reSyntax;
@@ -564,7 +569,7 @@ export function applySurgicalPatch(
 export function applyMultiBlockPatch(
 	filePath: string,
 	blocks: PatchBlock[],
-	options: { autoHeal?: boolean; syntaxGate?: "warn" | "block" } = {},
+	options: { autoHeal?: boolean; syntaxGate?: "warn" | "block"; execTimeoutMs?: number } = {},
 ): PatchResult {
 	const resolvedPath = resolvePatchPath(filePath);
 	const target = readPatchTarget(resolvedPath);
@@ -670,7 +675,7 @@ export function applyMultiBlockPatch(
 	}
 
 	let candidateContent = currentContent;
-	let syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent);
+	let syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent, options.execTimeoutMs);
 	let autoHealed = false;
 
 	if (!syntax.valid) {
@@ -679,7 +684,7 @@ export function applyMultiBlockPatch(
 			const healedJson = healJsonContent(candidateContent);
 			if (healedJson) {
 				candidateContent = healedJson;
-				syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent);
+				syntax = checkSyntaxContent(resolvedPath, candidateContent, originalContent, options.execTimeoutMs);
 				autoHealed = syntax.valid;
 			}
 		}

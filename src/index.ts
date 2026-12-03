@@ -96,11 +96,14 @@ function withoutPiDocumentation(systemPrompt: string): string {
 	return before + after;
 }
 
-function piDocsEnabled(ctx: any): boolean {
+function piDocsEnabled(
+	ctx: any,
+	resolveConfig: (cwd: string) => ReturnType<typeof loadKernelConfig> = (cwd) => loadKernelConfig(cwd),
+): boolean {
 	const sessionVal = piDocsEnabledBySession.get(getSessionId(ctx));
 	if (sessionVal !== undefined) return sessionVal;
 	const cwd = ctx?.sessionManager?.getCwd?.() || ctx?.cwd || process.cwd();
-	return loadKernelConfig(cwd).instructions.pi_docs ?? true;
+	return resolveConfig(cwd).instructions.pi_docs ?? true;
 }
 
 export function renderKernelGuidance(guidance: string, availableTools: ReadonlySet<string>): string {
@@ -316,8 +319,10 @@ export default async function unifiedHybridExtension(pi: ExtensionAPI) {
 				return {
 					dispose: () => unsubBranch?.(),
 					invalidate: () => {},
-					render: (width: number) =>
-						renderFooter(ctx, theme, footerData, width, currentIndex),
+					render: (width: number) => {
+						const renderCwd = ctx.sessionManager?.getCwd?.() || ctx.cwd || process.cwd();
+						return renderFooter(ctx, theme, footerData, width, currentIndex, getConfig(renderCwd));
+					},
 				};
 			});
 		}
@@ -423,7 +428,7 @@ export default async function unifiedHybridExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			const enabled = piDocsEnabled(ctx);
+			const enabled = piDocsEnabled(ctx, getConfig);
 			const message = `Pi documentation guidance: ${enabled ? "on" : "off"}`;
 			ctx.ui?.notify?.(message, "info");
 			if (!ctx.hasUI) console.log(message);
@@ -666,7 +671,7 @@ export default async function unifiedHybridExtension(pi: ExtensionAPI) {
 				}
 
 				await TreeSitterEngine.getInstance().loadLanguages([path.extname(resolvedPath).toLowerCase()]);
-				const syntaxRes = checkSyntax(resolvedPath);
+				const syntaxRes = checkSyntax(resolvedPath, getConfig(resultCwd).safety.exec_timeout_ms);
 
 				if (!syntaxRes.valid && syntaxRes.status === "failed") {
 					const warning = `\n\n[SYNTAX WARNING] ${syntaxRes.error}\nPlease fix this syntax error.`;
@@ -693,7 +698,7 @@ export default async function unifiedHybridExtension(pi: ExtensionAPI) {
 		const kernelConfig = getConfig(currentCwd);
 
 		const basePrompt = event.systemPrompt || "";
-		const includePiDocs = piDocsEnabled(ctx);
+		const includePiDocs = piDocsEnabled(ctx, getConfig);
 		if (!includePiDocs && event.systemPromptOptions?.sections?.docs !== undefined) {
 			delete event.systemPromptOptions.sections.docs;
 		}
